@@ -2318,24 +2318,27 @@ pub(crate) fn record(
             );
         }
 
-        // Ground-anchored feet Z: use min(lowest_foot_z, pelvis_anchored_z) so standing shoes stay
-        // flush on asphalt AND sitting/car-exit tucked-up feet NEVER launch Recep 50 cm over the roof!
+        // Ground-anchored feet Z: when grounded use min(lowest_foot_z, pelvis_anchored_z);
+        // when airborne (jumping/vaulting) track live_pelvis_z smoothly with clamp so tucked knees
+        // NEVER snap Recep vertically or lunge into the camera!
         let live_foot_z = match (bones_local[J_L_FOOT], bones_local[J_R_FOOT]) {
             (Some(lf), Some(rf)) => Some(ped_mat.pos.z + lf.z.min(rf.z) - 0.06),
             (Some(f), None) | (None, Some(f)) => Some(ped_mat.pos.z + f.z - 0.06),
             (None, None) => None,
         };
         let live_pelvis_z = bones_local[J_PELVIS].map(|p| ped_mat.pos.z + p.z - 0.94 * shared.char_scale);
-        let live_best_z = match (live_foot_z, live_pelvis_z) {
-            (Some(fz), Some(pz)) => Some(fz.min(pz)),
-            (Some(fz), None) => Some(fz),
-            (None, Some(pz)) => Some(pz),
-            (None, None) => None,
+        let live_best_z = if shared.ped_in_air {
+            live_pelvis_z.or(live_foot_z)
+        } else {
+            match (live_foot_z, live_pelvis_z) {
+                (Some(fz), Some(pz)) => Some(fz.min(pz)),
+                (Some(fz), None) => Some(fz),
+                (None, Some(pz)) => Some(pz),
+                (None, None) => None,
+            }
         };
-        let base_feet_z = if let Some(fz) = live_best_z
-            && (fz - ped_mat.pos.z).abs() < 1.45
-        {
-            fz
+        let base_feet_z = if let Some(fz) = live_best_z {
+            fz.clamp(ped_mat.pos.z - 1.32, ped_mat.pos.z - 0.52)
         } else if shared.has_ground_z && !shared.ped_in_air && (shared.ground_z - ped_mat.pos.z).abs() < 1.5 {
             shared.ground_z
         } else {
@@ -2393,6 +2396,15 @@ pub(crate) fn record(
                 }
                 if shared.flags & FLAG_GROUND_SHADOW != 0 {
                     let rad = lm.model.shadow_radius * shared.char_scale;
+                    // Keep character ground shadow planted on the road even while jumping in midair!
+                    let shadow_z = if shared.has_ground_z
+                        && (char_root.z - shared.ground_z) > -0.20
+                        && (char_root.z - shared.ground_z) < 6.0
+                    {
+                        shared.ground_z
+                    } else {
+                        char_root.z
+                    };
                     // Directional sun shadow FIRST (z+0.012) so contact shadow (z+0.015) MAX-blends cleanly over it!
                     let sun_xy = Vec3::new(-sun_dir[0], -sun_dir[1], 0.0);
                     let sun_xy_len = sun_xy.len();
@@ -2407,7 +2419,7 @@ pub(crate) fn record(
                             Vec3::new(
                                 char_root.x + s_fwd.x * cast * 0.58,
                                 char_root.y + s_fwd.y * cast * 0.58,
-                                char_root.z + 0.012,
+                                shadow_z + 0.012,
                             ),
                         );
                         if let Some(bone_va) = push_bones(&mats_buf) {
@@ -2427,7 +2439,7 @@ pub(crate) fn record(
                         }
                     }
                     mats_buf[0] = Mat4::from_trs(
-                        Vec3::new(char_root.x, char_root.y, char_root.z + 0.015),
+                        Vec3::new(char_root.x, char_root.y, shadow_z + 0.015),
                         Quat::IDENTITY,
                         Vec3::new(rad, rad, 1.0),
                     );

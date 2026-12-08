@@ -1876,13 +1876,12 @@ pub(crate) fn evaluate_character_bones(
     smooth_state: &mut Vec<Quat>,
     out_mats: &mut [Mat4; MAX_GPU_BONES],
 ) -> Vec3 {
-    // Anchor horizontal root XY to Jason's live `SKEL_Pelvis` (eliminates the measured ~19 cm
-    // offset behind Jason's real skeleton so held guns, phone, and melee hits align dead-on!).
-    let pelvis_xy_world = if let Some(pel) = pose.bones_local[J_PELVIS]
-        && pel.x.abs() < 0.65
-        && pel.y.abs() < 0.65
-    {
-        pose.entity_right.scale(pel.x).add(pose.entity_fwd.scale(pel.y))
+    // Anchor horizontal root XY to Jason's live `SKEL_Pelvis` with smooth clamping
+    // (eliminates the ~19 cm offset AND prevents hard snaps during jumps/vaults!).
+    let pelvis_xy_world = if let Some(pel) = pose.bones_local[J_PELVIS] {
+        pose.entity_right
+            .scale(pel.x.clamp(-0.55, 0.55))
+            .add(pose.entity_fwd.scale(pel.y.clamp(-0.55, 0.55)))
     } else {
         Vec3::ZERO
     };
