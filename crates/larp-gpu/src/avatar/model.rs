@@ -1901,15 +1901,23 @@ pub(crate) fn evaluate_character_bones(
     let busy_hands = (pose.action_mask & 7) != 0;
     let in_melee = (pose.action_mask & 4) != 0;
     let veh_trans = (pose.action_mask & 8) != 0;
-    let smooth_hz = if in_melee || busy_hands { 38.0 } else { 26.0 };
-    let smooth_alpha = (1.0 - (-dt.clamp(0.001, 0.1) * smooth_hz).exp()).clamp(0.18, 1.0);
+    let has_live_bones = pose.bones_local[J_PELVIS].is_some();
+    // GTA VI's crSkeleton is already smoothly animated by RAGE9 — avoid artificial lag
+    // ("hafif kayma") when live bones are active; keep softer smoothing only for procedural fallback.
+    let smooth_hz = if has_live_bones {
+        if in_melee || busy_hands { 75.0 } else { 58.0 }
+    } else {
+        24.0
+    };
+    let smooth_alpha = (1.0 - (-dt.clamp(0.001, 0.1) * smooth_hz).exp()).clamp(0.22, 1.0);
 
-    // Tighter anatomical yaw caps prevent shirt/shoulder wing stretching during car enter/exit!
-    let max_hip_yaw = if veh_trans { 0.55 } else { 0.90 };
-    let max_chest_twist = if veh_trans { 0.45 } else { 0.72 };
+    // Tighter anatomical yaw caps prevent shirt/shoulder wing stretching during car enter/exit
+    // and keep thighs/knees aligned cleanly with the stride direction.
+    let max_hip_yaw = if veh_trans { 0.45 } else { 0.78 };
+    let max_chest_twist = if veh_trans { 0.40 } else { 0.68 };
     let hip_yaw = pose.line_yaw(J_L_THIGH, J_R_THIGH, 0.06, max_hip_yaw).unwrap_or(0.0);
-    let shoulder_yaw = pose.line_yaw(J_L_UPPERARM, J_R_UPPERARM, 0.12, 1.15).unwrap_or(hip_yaw);
-    let pelvis_twist = hip_yaw * 0.72;
+    let shoulder_yaw = pose.line_yaw(J_L_UPPERARM, J_R_UPPERARM, 0.12, 1.10).unwrap_or(hip_yaw);
+    let pelvis_twist = hip_yaw * 0.55;
     let chest_twist = (shoulder_yaw - pelvis_twist).clamp(-max_chest_twist, max_chest_twist);
 
     match model.rig {
@@ -2043,7 +2051,27 @@ pub(crate) fn evaluate_character_bones(
                         && j.aim_weight > 0.01
                     {
                         let cur_dir = yaw_twist.mul(base_rot).rotate(rest_dir);
-                        if let Some(mut target_dir) = pose.dir_local(pair.0, pair.1).or_else(|| proc_dir(pair)) {
+                        // For the torso axis `(J_PELVIS, J_SPINE4)`, use shoulder midpoint instead of
+                        // raw `SKEL_Spine4` (which sits ~7.2 cm behind chest center on Jason's spine
+                        // and tilted Recep's chest/head ~18 deg backward behind Jason!).
+                        let live_target = if pair == (J_PELVIS, J_SPINE4) {
+                            if let (Some(pel), Some(la), Some(ra)) = (
+                                pose.bones_local[J_PELVIS],
+                                pose.bones_local[J_L_UPPERARM],
+                                pose.bones_local[J_R_UPPERARM],
+                            ) {
+                                let mid_sh = la.add(ra).scale(0.5);
+                                let mut d = mid_sh.sub(pel);
+                                d.y += 0.036; // neutral standing alignment -> 0 deg vertical
+                                let len = d.len();
+                                if len > 0.05 { Some(d.scale(1.0 / len)) } else { pose.dir_local(pair.0, pair.1) }
+                            } else {
+                                pose.dir_local(pair.0, pair.1)
+                            }
+                        } else {
+                            pose.dir_local(pair.0, pair.1)
+                        };
+                        if let Some(mut target_dir) = live_target.or_else(|| proc_dir(pair)) {
                             // Compensate Jason's neutral ~11 deg forward head-neck posture so Recep
                             // holds his head naturally upright when standing instead of bowing down.
                             if pair == (J_NECK, J_HEAD) {
@@ -2133,8 +2161,10 @@ pub(crate) fn evaluate_character_seated_bones(
     steer_rad: f32,
     out_mats: &mut [Mat4; MAX_GPU_BONES],
 ) {
-    let seat_scale = 0.72 * veh_scale;
-    let seat_local = Vec3::new(-0.31 * veh_scale, -0.10 * veh_scale, -0.22 * veh_scale);
+    // Full adult scale inside the compact Fiat 126 Bis cabin: head sits ~5 cm below
+    // the 1.25 m headliner, shoulders fill the driver's window, boots stay inside footwell!
+    let seat_scale = 0.96 * veh_scale;
+    let seat_local = Vec3::new(-0.32 * veh_scale, -0.14 * veh_scale, -0.54 * veh_scale);
     let seat_world_origin = veh_origin
         .add(veh_right.scale(seat_local.x))
         .add(veh_fwd.scale(seat_local.y))
@@ -2186,9 +2216,9 @@ pub(crate) fn evaluate_character_seated_bones(
             let is_left = low.contains("left") || low.starts_with("l_");
             let is_right = low.contains("right") || low.starts_with("r_");
             let local_delta = if low.contains("upleg") || low.contains("thigh") {
-                Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 1.42)
+                Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 1.72)
             } else if (low.contains("leg") || low.contains("calf")) && !low.contains("upleg") {
-                Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -1.28)
+                Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -0.65)
             } else if low.contains("forearm") || low.contains("lowerarm") {
                 let yaw = if is_left { -0.28 } else { 0.28 };
                 Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), yaw)

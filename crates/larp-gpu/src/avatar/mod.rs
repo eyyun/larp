@@ -480,10 +480,9 @@ PSIn VSMain(VSIn v) {
 PSOut PSMain(PSIn p) {
     PSOut o;
     if (isShadow > 0.5) {
-        // Soft radial contact shadow disc stored as rgb=0, alpha=shadow strength (< 0.62)
+        // Deep smooth radial contact / directional shadow oval stored as rgb=0, alpha < 0.78
         float r2 = dot(p.uv, p.uv);
-        float a = saturate(1.0 - r2);
-        a = a * a * 0.58;
+        float a = smoothstep(1.0, 0.12, r2) * 0.72;
         if (a < 0.01) discard;
         o.albedo = float4(0.0, 0.0, 0.0, a);
         o.normal = float4(0.5, 0.5, 1.0, 0.0);
@@ -595,11 +594,16 @@ void CSMain(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx :
         if (gidx < 16) {
             uint col = gidx & 3;
             uint row = gidx >> 2;
-            static const float kRowV[4] = { 0.07, 0.22, 0.50, 0.85 };
+            static const float kRowV[4] = { 0.06, 0.19, 0.34, 0.86 };
             float2 uv = float2((float(col) + 0.5) * 0.25, kRowV[row]);
             float avA = avAlbedoTex.SampleLevel(ptClamp, uv, 0).a;
-            float3 c = min(max(bgTex.SampleLevel(linClamp, uv, 0).rgb, 0.0), float3(12.0, 12.0, 12.0));
-            gsEnv[gidx] = float4(c, (avA < 0.02) ? 1.0 : 0.0);
+            float3 c = min(max(bgTex.SampleLevel(linClamp, uv, 0).rgb, 0.0), float3(24.0, 24.0, 24.0));
+            float w = (avA < 0.02) ? 1.0 : 0.0;
+            if (row < 3 && depthOcc != 0 && w > 0.5) {
+                float sLinEnv = linearize(sceneDepth.SampleLevel(ptClamp, uv, 0));
+                if (sLinEnv < 65.0) w = 0.15; // foreground tree/building, not open sky
+            }
+            gsEnv[gidx] = float4(c, w);
         } else {
             uint ti = gidx - 16; // 0..47
             uint ci = ti / 12;   // 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1)
@@ -668,37 +672,49 @@ void CSMain(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx :
     }
 
     if (isShadowPx) {
-        // Soft ground contact shadow darkening GTA VI's road/sand/deck cleanly
-        outTex[tid.xy] = float4(bg.rgb * (1.0 - av.a * 0.82), bg.a);
+        // Deep crisp ground contact & directional sun shadow darkening GTA VI's road/ground
+        outTex[tid.xy] = float4(bg.rgb * (1.0 - saturate(av.a * 1.15)), bg.a);
         return;
     }
 
-    // Aggregate frame sky / horizon / ground HDR radiance from shared coarse grid
+    // Aggregate frame sky / horizon / ground HDR radiance AND detect GTA VI's real visible
+    // sun/sunset glare peak directly from `bgTex` so backlit shadows match real GTA VI 1:1!
+    static const float kEnvRowV[4] = { 0.06, 0.19, 0.34, 0.86 };
     float3 skySum = 0.0; float skyW = 0.0;
     float3 horSum = 0.0; float horW = 0.0;
     float3 gndSum = 0.0; float gndW = 0.0;
+    float  peakLum = 0.0;
+    float3 peakCol = 0.0;
+    uint   peakIdx = 0u;
     [unroll]
-    for (uint i = 0; i < 8; ++i) {
+    for (uint i = 0; i < 12; ++i) {
         float4 s = gsEnv[i];
-        skySum += s.rgb * s.w;
-        skyW += s.w;
-    }
-    [unroll]
-    for (uint i2 = 8; i2 < 12; ++i2) {
-        float4 s = gsEnv[i2];
-        horSum += s.rgb * s.w;
-        horW += s.w;
+        float sl = luma(s.rgb);
+        if (s.w > 0.5 && sl > peakLum) {
+            peakLum = sl;
+            peakCol = s.rgb;
+            peakIdx = i;
+        }
+        // Clamp direct sun-disc spikes out of diffuse sky-dome average
+        float3 clamped = min(s.rgb, float3(2.2, 2.2, 2.2));
+        if (i < 8) {
+            skySum += clamped * s.w;
+            skyW += s.w;
+        } else {
+            horSum += clamped * s.w;
+            horW += s.w;
+        }
     }
     [unroll]
     for (uint i3 = 12; i3 < 16; ++i3) {
         float4 s = gsEnv[i3];
-        gndSum += s.rgb * s.w;
+        gndSum += min(s.rgb, float3(2.0, 2.0, 2.0)) * s.w;
         gndW += s.w;
     }
-    float3 envSky = (skyW > 0.5) ? (skySum / skyW) : float3(0.55, 0.72, 1.0);
-    float3 envHor = (horW > 0.5) ? (horSum / horW) : envSky * 0.75;
-    float3 envGnd = (gndW > 0.5) ? (gndSum / gndW) : envHor * 0.55;
-    float globalLum = max(0.03, luma(envSky * 0.30 + envHor * 0.42 + envGnd * 0.28));
+    float3 envSky = (skyW > 0.2) ? (skySum / skyW) : float3(0.28, 0.38, 0.58);
+    float3 envHor = (horW > 0.2) ? (horSum / horW) : envSky * 0.85;
+    float3 envGnd = (gndW > 0.2) ? (gndSum / gndW) : envHor * 0.35;
+    float  skyLum = clamp(luma(envSky * 0.65 + envHor * 0.35), 0.015, 2.5);
 
     // C1-smooth per-pixel bilinear interpolation across the 4 deterministic 64x64 lattice corners
     // (100% continuous across every pixel & tile boundary -> ZERO blocky 8x8 squares!).
@@ -715,7 +731,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx :
             cSum += t.rgb;
             cW   += t.w;
         }
-        cornerCol[ci] = (cW > 0.05) ? (cSum / cW) : envHor;
+        cornerCol[ci] = (cW > 0.05) ? (cSum / cW) : envGnd;
     }
     float2 fCell = saturate((float2(tid.xy) - float2(cell * 64)) / 64.0);
     fCell = fCell * fCell * (3.0 - 2.0 * fCell); // C1 Hermite smoothstep
@@ -724,19 +740,22 @@ void CSMain(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx :
         lerp(cornerCol[2], cornerCol[3], fCell.x),
         fCell.y
     );
-    float localLum = max(0.02, luma(localBg));
+    float localLum = clamp(luma(localBg), 0.008, 2.5);
 
-    // Physical HDR exposure recovery: typical GTA VI ground/walls have ~0.20 albedo, so
-    // incident linear irradiance ~ surrounding_pixel_luminance / 0.20!
-    float localIrrad  = clamp(localLum / 0.21, 0.05, 16.0);
-    float globalIrrad = clamp(globalLum / 0.23, 0.06, 14.0);
-    float sceneIrrad  = lerp(globalIrrad, localIrrad, 0.72);
-    // Tree-shadow / direct-sun detector: drops cleanly when ground around feet is shaded!
-    float sunVis = smoothstep(0.24, 1.05, localLum / max(globalLum * 0.90, 0.04));
-
-    float3 skyChroma = clamp(envSky / max(luma(envSky), 0.03), 0.55, 1.55);
-    float3 gndChroma = clamp(envGnd / max(luma(envGnd), 0.03), 0.55, 1.55);
-    float3 locChroma = clamp(localBg / max(localLum, 0.03), 0.65, 1.45);
+    // Lock sun direction & tint directly onto GTA VI's live visible HDR sun peak when on-screen!
+    float3 L = normalize(sunDir);
+    float3 realSunCol = sunCol;
+    if (peakLum > max(skyLum * 1.85, 0.42)) {
+        uint pColIdx = peakIdx & 3;
+        uint pRowIdx = peakIdx >> 2;
+        float2 pUv = float2((float(pColIdx) + 0.5) * 0.25, kEnvRowV[pRowIdx]);
+        float2 pNdc = float2(pUv.x * 2.0 - 1.0, 1.0 - pUv.y * 2.0);
+        float3 peakDir = normalize(camFwd + camRight * (pNdc.x / fx) + camUp * (pNdc.y / fy));
+        float sunLock = saturate((peakLum / max(skyLum, 0.05) - 1.85) / 2.2);
+        L = normalize(lerp(L, peakDir, sunLock));
+        float3 peakNorm = clamp(peakCol / max(peakLum, 0.01), 0.45, 1.55);
+        realSunCol = lerp(realSunCol, peakNorm * 1.15, sunLock * 0.85);
+    }
 
     // Reconstruct pixel world view ray `V` (pointing from surface toward camera)
     float2 pixUv = (float2(tid.xy) + 0.5) * invSz;
@@ -747,77 +766,101 @@ void CSMain(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx :
     float4 nPack = avNormalTex.Load(p);
     float3 N = normalize((nPack.xyz * 2.0 - 1.0) + float3(0.0, 0.0, 1e-5));
     int matId = int(round(nPack.w * 8.0));
-    float3 L = normalize(sunDir);
     float3 H = normalize(L + V);
     float3 R = reflect(-V, N);
 
-    float ndl  = saturate(dot(N, L));
-    float wrap = saturate((dot(N, L) + 0.42) / 1.42);
+    float ndlRaw = dot(N, L);
+    float ndl  = saturate(ndlRaw);
     float ndv  = saturate(dot(N, V));
     float ndh  = saturate(dot(N, H));
     float hemi = saturate(N.z * 0.5 + 0.5);
 
-    // Real-time GTA VI sky/ground GI ambient + key sunlight + soft camera-side bounce
-    float3 ambIrrad = lerp(gndChroma * 0.78, skyChroma * 1.15, hemi)
-                    * lerp(float3(1.0, 1.0, 1.0), locChroma, 0.42)
-                    * sceneIrrad * 0.56;
-    float3 keyIrrad = sunCol * lerp(float3(1.0, 1.0, 1.0), locChroma, 0.22)
-                    * sceneIrrad * (0.22 + 0.95 * sunVis);
-    float3 fillBounce = locChroma * sceneIrrad * (0.14 * ndv);
+    // Physical GTA VI linear HDR ambient & directional sunlight:
+    // - `envSky` is DIRECT incident sky radiance (never divide by 0.23!)
+    // - `localShadow` smoothly darkens key light when parked/standing under bridges or trees
+    // - `vAO` deepens lower bumpers, wheel wells, chin, and undersides just like RAGE9 GI
+    float localShadow = smoothstep(0.06, 0.55, localLum / max(skyLum * 0.60, 0.025));
+    float vAO = lerp(0.32, 1.0, saturate(N.z * 0.60 + 0.58));
+    float3 skyDome = min(envSky * 0.72 + envHor * 0.28, float3(2.2, 2.2, 2.2));
+    float3 gndBounce = min(localBg, float3(1.4, 1.4, 1.4));
+    float3 ambIrrad = lerp(gndBounce * 0.36, skyDome * 0.30, hemi) * (0.42 + 0.58 * localShadow) * vAO;
+
+    float sunStrength = clamp(max(skyLum * 1.75, localLum * 3.8), 0.14, 5.5) * (0.06 + 0.94 * localShadow);
+    float3 keyIrrad = realSunCol * sunStrength;
+
+    // Backlit golden sunset / rim glow matching real GTA VI silhouettes when sun is behind subject
+    float backSun = saturate(dot(-V, L) * 0.75 + 0.25);
+    float rimMask = pow(1.0 - ndv, 3.6) * backSun * (0.25 + 0.75 * hemi) * localShadow;
 
     float3 albedo = av.rgb;
     float3 lit = 0.0;
 
     if (matId == 1) {
-        // MAT_CAR_PAINT: Glossy automotive clearcoat + live GTA VI HDR sky/world Fresnel reflections!
+        // MAT_CAR_PAINT: Deep RAGE9 automotive clearcoat + crisp dual-lobe GGX + HDR sky/SSR reflections
+        float3 paintAlb = albedo * 0.50;
         float3 refl = sampleEnvReflect(R, envSky, envHor, envGnd);
-        float fres = 0.045 + 0.955 * pow(1.0 - ndv, 4.2);
-        float specClear = pow(ndh, 96.0) * 1.15 * ndl;
-        float specBroad = pow(ndh, 18.0) * 0.16 * ndl;
-        float3 diff = albedo * (ambIrrad * 0.78 + keyIrrad * (0.68 * ndl + 0.32 * wrap));
-        lit = diff * (1.0 - fres * 0.42) + refl * (fres * 0.92 + 0.06) + keyIrrad * (specClear + specBroad);
+        float fres = 0.04 + 0.96 * pow(1.0 - ndv, 4.5);
+        float specClear = pow(ndh, 180.0) * 2.40 * ndl;
+        float specFlake = pow(ndh, 24.0) * 0.26 * ndl;
+        float3 diff = paintAlb * (ambIrrad + keyIrrad * ndl);
+        lit = diff * (1.0 - fres * 0.52)
+            + refl * (0.07 + fres * 1.08) * (0.45 + 0.55 * vAO)
+            + keyIrrad * (specClear + specFlake * (0.35 + 0.65 * paintAlb))
+            + keyIrrad * (rimMask * 0.28);
     } else if (matId == 2) {
-        // MAT_CAR_GLASS: Tinted windshield/windows (interior + Recep behind!) + mirror HDR reflection!
+        // MAT_CAR_GLASS: Dark smoky automotive glass + faint cabin pass-through + razor-sharp Fresnel reflection
         float3 refl = sampleEnvReflect(R, envSky, envHor, envGnd);
-        float fres = 0.16 + 0.84 * pow(1.0 - ndv, 3.0);
-        float spec = pow(ndh, 160.0) * 1.50 * ndl;
-        float3 baseThrough = albedo * (ambIrrad * 0.85 + keyIrrad * (0.45 * wrap));
-        lit = lerp(baseThrough, refl, saturate(fres * 0.82)) + keyIrrad * spec;
+        float fres = 0.10 + 0.90 * pow(1.0 - ndv, 3.4);
+        float spec = pow(ndh, 220.0) * 2.80 * ndl;
+        float3 interior = albedo * 0.56 * (ambIrrad * 0.95 + keyIrrad * (0.40 * ndl));
+        // On open window gaps above seat headrests (near-black av.rgb), let tinted real GTA VI scene peek through
+        float gapMask = saturate(1.0 - luma(albedo) * 22.0);
+        float3 through = lerp(interior, bg.rgb * 0.24, gapMask * 0.75);
+        lit = lerp(through, refl * 0.92, saturate(fres * 0.88)) + keyIrrad * spec;
     } else if (matId == 3) {
-        // MAT_CAR_CHROME: Mirror chrome trim & brushed metallic silver rims!
+        // MAT_CAR_CHROME: True metallic chrome bumpers, handles, and brushed aluminum rims
         float3 refl = sampleEnvReflect(R, envSky, envHor, envGnd);
-        float fres = 0.35 + 0.65 * pow(1.0 - ndv, 3.0);
-        float spec = pow(ndh, 64.0) * 1.25 * ndl;
-        lit = albedo * (ambIrrad * 0.35 + keyIrrad * (0.35 * ndl)) + albedo * refl * (0.55 + 0.45 * fres) + keyIrrad * spec;
+        float fres = 0.45 + 0.55 * pow(1.0 - ndv, 3.0);
+        float spec = pow(ndh, 96.0) * 1.85 * ndl;
+        float3 metalTint = clamp(albedo * 0.78, 0.22, 0.82);
+        lit = metalTint * (ambIrrad * 0.16 + keyIrrad * (0.18 * ndl))
+            + metalTint * refl * (0.48 + 0.52 * fres) * (0.45 + 0.55 * vAO)
+            + keyIrrad * spec;
     } else if (matId == 4) {
-        // MAT_CAR_RUBBER: Matte tires, black trim, and cabin interior!
-        float spec = pow(ndh, 12.0) * 0.06 * ndl;
-        lit = albedo * (ambIrrad * 0.75 + keyIrrad * (0.55 * ndl + 0.30 * wrap)) + keyIrrad * spec;
+        // MAT_CAR_RUBBER: Matte vulcanized tires, black seals, and dark interior trim
+        float spec = pow(ndh, 14.0) * 0.08 * ndl;
+        lit = (albedo * 0.46) * (ambIrrad * 0.85 + keyIrrad * (0.70 * ndl)) + keyIrrad * spec;
     } else if (matId == 5) {
-        // MAT_CAR_HEADLIGHT: Reflective headlight glass + glowing warm-white lamps at dusk/night!
+        // MAT_CAR_HEADLIGHT: Chrome reflector glass + auto warm halogen headlights at dusk/sunset/night
         float3 refl = sampleEnvReflect(R, envSky, envHor, envGnd);
-        bool night = (clockHr < 6.3 || clockHr > 18.7);
-        bool headOn = ((vehLights & 1u) != 0u) || night;
-        float3 em = headOn ? (float3(4.8, 4.3, 3.3) * max(0.45, globalIrrad * 0.65)) : 0.0;
-        lit = albedo * (ambIrrad * 0.65 + keyIrrad * 0.65) + refl * 0.35 + em;
+        bool duskOrNight = (clockHr < 6.8 || clockHr > 17.5);
+        bool headOn = ((vehLights & 1u) != 0u) || duskOrNight;
+        float3 em = headOn ? (float3(3.4, 2.9, 2.0) * max(0.32, skyLum * 0.55)) : 0.0;
+        lit = (albedo * 0.35) * (ambIrrad * 0.50 + keyIrrad * (0.55 * ndl)) + refl * 0.55 + em;
     } else if (matId == 6) {
-        // MAT_CAR_TAILLIGHT: Glossy ruby taillight + dusk glow + bright crimson HDR brake-light flare!
+        // MAT_CAR_TAILLIGHT: Glossy ruby lens + warm dusk tailglow + vivid crimson brake flare
         float3 refl = sampleEnvReflect(R, envSky, envHor, envGnd);
-        bool night = (clockHr < 6.3 || clockHr > 18.7);
+        bool duskOrNight = (clockHr < 6.8 || clockHr > 17.5);
         bool brake = (vehLights & 2u) != 0u;
-        float tailStr = brake ? 5.5 : (night ? 1.4 : 0.12);
-        float3 em = float3(1.0, 0.06, 0.03) * tailStr * max(0.55, globalIrrad * 0.55);
-        lit = albedo * (ambIrrad * 0.60 + keyIrrad * 0.70) + refl * 0.25 + em;
+        float tailStr = brake ? 4.5 : (duskOrNight ? 0.95 : 0.06);
+        float3 em = float3(1.0, 0.04, 0.02) * tailStr * max(0.35, skyLum * 0.45);
+        lit = (albedo * 0.45) * (ambIrrad * 0.55 + keyIrrad * (0.65 * ndl)) + refl * 0.35 + em;
     } else if (matId == 7) {
-        // MAT_CAR_PLATE: Crisp painted metal plate
-        lit = albedo * (ambIrrad * 0.85 + keyIrrad * (0.65 * ndl + 0.35 * wrap));
+        // MAT_CAR_PLATE: Crisp painted aluminum license plate (physical white cap, subtle clearcoat)
+        float3 refl = sampleEnvReflect(R, envSky, envHor, envGnd);
+        float fres = 0.04 + 0.96 * pow(1.0 - ndv, 4.5);
+        lit = (albedo * 0.48) * (ambIrrad + keyIrrad * ndl) + refl * (fres * 0.25);
     } else {
-        // MAT_CHARACTER (Recep Ivedik / Steve / Roblox): Soft realistic skin & cloth, ZERO plastic shine!
-        float sheen = pow(1.0 - ndv, 3.8) * 0.09 * (0.4 + 0.6 * hemi);
-        float softSpec = pow(ndh, 16.0) * 0.05 * ndl;
-        lit = albedo * (ambIrrad * 0.92 + keyIrrad * (0.58 * wrap + 0.42 * ndl) + fillBounce)
-            + skyChroma * sceneIrrad * sheen
-            + keyIrrad * softSpec;
+        // MAT_CHARACTER (Recep Ivedik): Filmic GTA VI skin & cloth matching Jason's shadow/sun range 1:1
+        float aLum = luma(albedo);
+        float3 charAlb = lerp(float3(aLum, aLum, aLum), albedo, 0.80) * 0.56;
+        // Subtle subsurface terminator wrap ONLY right at the light/shadow boundary (zero bleed in deep shadow)
+        float sssTerm = smoothstep(-0.14, 0.36, ndlRaw) * 0.14;
+        float softSpec = pow(ndh, 22.0) * 0.07 * ndl;
+        float clothSheen = pow(1.0 - ndv, 3.8) * 0.06 * (0.35 + 0.65 * hemi);
+        lit = charAlb * (ambIrrad * 1.05 + keyIrrad * (ndl + sssTerm))
+            + skyDome * clothSheen * (0.45 + 0.55 * localShadow)
+            + keyIrrad * (softSpec + rimMask * 0.34);
     }
 
     if (hdrMode == 0) {
@@ -885,7 +928,7 @@ const _: () = assert!(COMP_CB_WORDS == 32);
 const FIRST: [u32; 6] = [0; 6];
 const RING_SLOTS: usize = 4;
 const HEAP_SLOTS: u32 = 512;
-const MAX_BONE_SLOTS_PER_FRAME: usize = 6; // Vehicle, Character, Vehicle shadow, Character shadow + spare
+const MAX_BONE_SLOTS_PER_FRAME: usize = 8; // Vehicle, Character, contact + directional sun shadows + spare
 const BONE_CB_STRIDE: usize = size_of::<[Mat4; MAX_GPU_BONES]>();
 const _: () = assert!(BONE_CB_STRIDE == 4096 && BONE_CB_STRIDE.is_multiple_of(256));
 
@@ -1774,21 +1817,21 @@ impl Renderer {
 
 fn sun_and_sky(hours: f32) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
     let h = hours.rem_euclid(24.0);
-    // Sun elevation peaks at 13:00 in Leonida
-    let day_t = ((h - 6.0) / 12.0).clamp(0.0, 1.0);
-    let elev = (day_t * std::f32::consts::PI).sin();
-    let is_day = h > 5.5 && h < 19.5;
+    // Leonida (26°N): sun rises East (+X) at 6:00, arcs South (-Y) peaking at 12:30, sets West (-X) at 19:00
+    let day_t = ((h - 6.0) / 13.0).clamp(0.0, 1.0);
+    let az = day_t * std::f32::consts::PI;
+    let elev = az.sin();
+    let is_day = h > 5.5 && h < 19.6;
     if is_day {
-        let az = (h - 6.0) / 12.0 * std::f32::consts::PI;
-        let dir = Vec3::new(-az.cos() * 0.7, 0.35, 0.25 + elev * 0.85).norm_or(Vec3::new(0.4, 0.4, 0.8));
+        let dir = Vec3::new(az.cos() * 0.92, -0.34, 0.14 + elev * 0.88).norm_or(Vec3::new(0.4, -0.3, 0.8));
         let warm = 1.0 - elev;
-        let sun = [1.0 + 0.15 * warm, 0.96 - 0.25 * warm, 0.88 - 0.40 * warm];
+        let sun = [1.0 + 0.25 * warm, 0.94 - 0.28 * warm, 0.84 - 0.46 * warm];
         let sky = [0.46 + 0.12 * elev, 0.62 + 0.12 * elev, 0.86];
         let ground = [0.34, 0.30, 0.26];
         (dir.to_arr(), sun, sky, ground)
     } else {
         // Moon + Leonida neon ambient bounce at night
-        let dir = Vec3::new(0.3, 0.4, 0.85).norm_or(Vec3::new(0.0, 0.0, 1.0));
+        let dir = Vec3::new(-0.3, -0.4, 0.85).norm_or(Vec3::new(0.0, 0.0, 1.0));
         let sun = [0.22, 0.28, 0.42];
         let sky = [0.16, 0.22, 0.36];
         let ground = [0.18, 0.14, 0.16];
@@ -2080,6 +2123,8 @@ pub(crate) fn record(
     let sd_ib_bytes = r.shadow_disc.ib.size;
     let sd_index_count = r.shadow_disc.index_count;
 
+    let (sun_dir, sun_col, _sky_col, _ground_col) = sun_and_sky(shared.clock_hours);
+
     // 1) Vehicle geometry (Fiat 126 Bis / any `.glb` vehicle!) evaluated first so seated character
     //    can sit cleanly inside the cabin behind the windshield!
     if draw_veh_want
@@ -2125,11 +2170,17 @@ pub(crate) fn record(
             }
         }
         if shared.flags & FLAG_GROUND_SHADOW != 0 {
-            let rad = lm.model.shadow_radius * shared.veh_scale;
-            mats_buf[0] = Mat4::from_trs(
-                Vec3::new(grounded_origin.x, grounded_origin.y, grounded_origin.z + 0.015),
-                Quat::IDENTITY,
-                Vec3::new(rad, rad, 1.0),
+            // 1a) Tight vehicle-aligned underbody contact shadow oval (exact Fiat footprint!)
+            let sx = (lm.model.shadow_radius * 0.60).max(0.84) * shared.veh_scale;
+            let sy = (lm.model.shadow_radius * 1.15).max(1.66) * shared.veh_scale;
+            let flat_fwd = Vec3::new(veh_mat.fwd.x, veh_mat.fwd.y, 0.0).norm_or(Vec3::new(0.0, 1.0, 0.0));
+            let flat_right = Vec3::new(flat_fwd.y, -flat_fwd.x, 0.0);
+            let flat_up = Vec3::new(0.0, 0.0, 1.0);
+            mats_buf[0] = Mat4::from_basis(
+                flat_right.scale(sx),
+                flat_fwd.scale(sy),
+                flat_up,
+                Vec3::new(grounded_origin.x, grounded_origin.y, grounded_origin.z + 0.014),
             );
             if let Some(bone_va) = push_bones(&mats_buf) {
                 draws.push(PendingDraw {
@@ -2145,6 +2196,39 @@ pub(crate) fn record(
                     mat_class: 0,
                     pass_kind: 2,
                 });
+            }
+            // 1b) Directional sun cast shadow offset along `-sun_dir.xy`
+            let sun_xy = Vec3::new(-sun_dir[0], -sun_dir[1], 0.0);
+            let sun_xy_len = sun_xy.len();
+            if sun_dir[2] > 0.08 && sun_xy_len > 0.05 {
+                let s_fwd = sun_xy.scale(1.0 / sun_xy_len);
+                let s_right = Vec3::new(s_fwd.y, -s_fwd.x, 0.0);
+                let cast = (0.65 / sun_dir[2].max(0.28)).clamp(0.25, 1.85) * shared.veh_scale;
+                mats_buf[0] = Mat4::from_basis(
+                    s_right.scale(sx * 1.08),
+                    s_fwd.scale(sy + cast * 0.55),
+                    flat_up,
+                    Vec3::new(
+                        grounded_origin.x + s_fwd.x * cast * 0.72,
+                        grounded_origin.y + s_fwd.y * cast * 0.72,
+                        grounded_origin.z + 0.011,
+                    ),
+                );
+                if let Some(bone_va) = push_bones(&mats_buf) {
+                    draws.push(PendingDraw {
+                        vb: sd_vb.clone(),
+                        vb_bytes: sd_vb_bytes,
+                        ib: sd_ib.clone(),
+                        ib_bytes: sd_ib_bytes,
+                        bone_va,
+                        index_start: 0,
+                        index_count: sd_index_count,
+                        tex_res: lm.gpu_textures[0].res.clone(),
+                        point_filter: false,
+                        mat_class: 0,
+                        pass_kind: 2,
+                    });
+                }
             }
         }
         status_parts.push(lm.model.name.clone());
@@ -2263,12 +2347,11 @@ pub(crate) fn record(
             Renderer::upload_pending_model(list, lm);
             mats_buf.fill(Mat4::IDENTITY);
             let char_root = evaluate_character_bones(&lm.model, &pose, dt, &mut r.char_smooth, &mut mats_buf);
-            // Hide custom character automatically in GTA VI 1st-person view (smartphone, iron-sight
-            // aim, inspecting, or tight wall camera) so camera NEVER clips inside Recep's skull/chest!
+            // Hide custom character ONLY in true 1st-person inside-skull camera (< 0.32 m)
+            // so Selfie Camera (~0.70 m) shows Recep Ivedik instead of hiding him!
             let head_world = Vec3::new(char_root.x, char_root.y, char_root.z + 1.62 * shared.char_scale);
             let cam_to_head = cam.pos.sub(head_world).len();
-            let using_phone = (shared.ped_action_mask & 2) != 0;
-            let hide_for_fp = cam_to_head < 0.68 || (using_phone && cam_to_head < 1.25);
+            let hide_for_fp = cam_to_head < 0.32;
             if !hide_for_fp {
                 if let Some(bone_va) = push_bones(&mats_buf) {
                     for part in &lm.model.parts {
@@ -2310,6 +2393,39 @@ pub(crate) fn record(
                             pass_kind: 2,
                         });
                     }
+                    // Directional sun shadow cast along `-sun_dir.xy` matching GTA VI's shadows
+                    let sun_xy = Vec3::new(-sun_dir[0], -sun_dir[1], 0.0);
+                    let sun_xy_len = sun_xy.len();
+                    if sun_dir[2] > 0.08 && sun_xy_len > 0.05 {
+                        let s_fwd = sun_xy.scale(1.0 / sun_xy_len);
+                        let s_right = Vec3::new(s_fwd.y, -s_fwd.x, 0.0);
+                        let cast = (0.78 / sun_dir[2].max(0.28)).clamp(0.30, 2.20) * shared.char_scale;
+                        mats_buf[0] = Mat4::from_basis(
+                            s_right.scale(rad * 0.82),
+                            s_fwd.scale(rad + cast * 0.65),
+                            Vec3::new(0.0, 0.0, 1.0),
+                            Vec3::new(
+                                char_root.x + s_fwd.x * cast * 0.58,
+                                char_root.y + s_fwd.y * cast * 0.58,
+                                char_root.z + 0.012,
+                            ),
+                        );
+                        if let Some(bone_va) = push_bones(&mats_buf) {
+                            draws.push(PendingDraw {
+                                vb: sd_vb.clone(),
+                                vb_bytes: sd_vb_bytes,
+                                ib: sd_ib.clone(),
+                                ib_bytes: sd_ib_bytes,
+                                bone_va,
+                                index_start: 0,
+                                index_count: sd_index_count,
+                                tex_res: lm.gpu_textures[0].res.clone(),
+                                point_filter: false,
+                                mat_class: 0,
+                                pass_kind: 2,
+                            });
+                        }
+                    }
                 }
             }
             status_parts.push(lm.model.name.clone());
@@ -2342,7 +2458,6 @@ pub(crate) fn record(
         (far_p / (far_p - near_p), -(near_p * far_p) / (far_p - near_p))
     };
 
-    let (sun_dir, sun_col, _sky_col, _ground_col) = sun_and_sky(shared.clock_hours);
     let exposure = if pre_exposure.is_finite() && pre_exposure > 0.01 { pre_exposure } else { 1.0 };
     let _ = jitter;
 
@@ -2395,7 +2510,7 @@ pub(crate) fn record(
         l.ClearRenderTargetView(rtvs[1], &[0.5, 0.5, 1.0, 0.0], None);
         l.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, if depth_inverted { 0.0 } else { 1.0 }, 0, None);
         l.OMSetRenderTargets(2, Some(rtvs.as_ptr()), false, Some(&dsv));
-        l.OMSetBlendFactor(Some(&[0.44, 0.44, 0.44, 1.0]));
+        l.OMSetBlendFactor(Some(&[0.30, 0.30, 0.30, 1.0]));
         l.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
