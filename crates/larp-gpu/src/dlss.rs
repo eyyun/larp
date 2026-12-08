@@ -1760,6 +1760,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::avatar::record(
+                list,
+                state,
+                out,
+                depth,
+                render,
+                upscale,
+                jitter,
+                [read(desc, 0x19C), read(desc, 0x1A0)],
+                read(desc, 0x1A4),
+                ctx.flags & FFX_DEPTH_INVERTED != 0,
+                ctx.flags & FFX_HDR != 0,
+                pre_exposure,
+            );
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

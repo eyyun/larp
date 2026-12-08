@@ -381,6 +381,13 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// Reads the title's exact render-thread `grcViewport` camera for the GPU frame
+/// currently being recorded on this thread (0-frame lag relative to `sceneDepth`
+/// and `out`).
+pub(crate) fn current_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:

@@ -454,6 +454,25 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            if result == Some(ffx::OK)
+                && let (Some(out), Some(depth)) = (host[OUTPUT], host[1])
+            {
+                state.after_foreign(list);
+                crate::avatar::record(
+                    list,
+                    state,
+                    out.as_raw(),
+                    depth.as_raw(),
+                    title.render,
+                    title.upscale,
+                    title.jitter,
+                    title.planes,
+                    title.fov,
+                    ctx_flags & DEPTH_INVERTED != 0,
+                    ctx_flags & 1 != 0,
+                    title.pre_exposure,
+                );
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
