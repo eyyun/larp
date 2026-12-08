@@ -2327,15 +2327,11 @@ pub(crate) fn record(
             (None, None) => None,
         };
         let live_pelvis_z = bones_local[J_PELVIS].map(|p| ped_mat.pos.z + p.z - 0.94 * shared.char_scale);
-        let live_best_z = if shared.ped_in_air {
-            live_pelvis_z.or(live_foot_z)
-        } else {
-            match (live_foot_z, live_pelvis_z) {
-                (Some(fz), Some(pz)) => Some(fz.min(pz)),
-                (Some(fz), None) => Some(fz),
-                (None, Some(pz)) => Some(pz),
-                (None, None) => None,
-            }
+        let live_best_z = match (live_foot_z, live_pelvis_z) {
+            (Some(fz), Some(pz)) => Some(if shared.ped_in_air { pz.min(fz) * 0.5 + pz * 0.5 } else { fz.min(pz) }),
+            (Some(fz), None) => Some(fz),
+            (None, Some(pz)) => Some(pz),
+            (None, None) => None,
         };
         let base_feet_z = if let Some(fz) = live_best_z {
             fz.clamp(ped_mat.pos.z - 1.32, ped_mat.pos.z - 0.52)

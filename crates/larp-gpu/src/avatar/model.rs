@@ -1901,14 +1901,14 @@ pub(crate) fn evaluate_character_bones(
     let in_melee = (pose.action_mask & 4) != 0;
     let veh_trans = (pose.action_mask & 8) != 0;
     let has_live_bones = pose.bones_local[J_PELVIS].is_some();
-    // GTA VI's crSkeleton is already smoothly animated by RAGE9 — avoid artificial lag
-    // ("hafif kayma") when live bones are active; keep softer smoothing only for procedural fallback.
+    // Smooth natural rotational slerp so transitions, jumps, and combat punches carry weight
+    // instead of looking twitchy or overly fast (root XY still tracks zero-lag directly).
     let smooth_hz = if has_live_bones {
-        if in_melee || busy_hands { 75.0 } else { 58.0 }
+        if in_melee || busy_hands { 34.0 } else { 24.0 }
     } else {
-        24.0
+        20.0
     };
-    let smooth_alpha = (1.0 - (-dt.clamp(0.001, 0.1) * smooth_hz).exp()).clamp(0.22, 1.0);
+    let smooth_alpha = (1.0 - (-dt.clamp(0.001, 0.1) * smooth_hz).exp()).clamp(0.16, 0.72);
 
     // Tighter anatomical yaw caps prevent shirt/shoulder wing stretching during car enter/exit
     // and keep thighs/knees aligned cleanly with the stride direction.
@@ -2145,7 +2145,8 @@ pub(crate) fn evaluate_character_bones(
                         }
                     }
 
-                    smooth_state[ji] = smooth_state[ji].slerp(target_delta, smooth_alpha);
+                    let clav_alpha = if is_clav { (smooth_alpha * 0.65).clamp(0.10, 0.48) } else { smooth_alpha };
+                    smooth_state[ji] = smooth_state[ji].slerp(target_delta, clav_alpha);
                     let final_rot = smooth_state[ji].mul(base_rot);
                     posed_rot[ji] = final_rot;
                     posed_pos[ji] = base_pos;
