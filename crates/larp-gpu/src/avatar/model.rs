@@ -2046,6 +2046,23 @@ pub(crate) fn evaluate_character_bones(
                     };
 
                     let mut target_delta = yaw_twist;
+                    // Scapulohumeral rhythm: the clavicle/shoulder bone follows ~30% of the live
+                    // upper-arm swing away from its rest direction, so the deltoid cap lifts with the
+                    // arm instead of collapsing (the child arm still aims at the exact world target).
+                    let is_clav = j.gta_pair.is_none() && (low.contains("shoulder") || low.contains("clavicle"));
+                    if is_clav {
+                        let is_l = low.contains("left") || low.starts_with("l_") || low.ends_with("_l") || low.ends_with(".l");
+                        let pair = if is_l { (J_L_UPPERARM, J_L_FOREARM) } else { (J_R_UPPERARM, J_R_FOREARM) };
+                        let arm_rest = model.joints[..n]
+                            .iter()
+                            .find(|c| c.parent == Some(ji) && c.gta_pair == Some(pair))
+                            .and_then(|c| c.rest_dir);
+                        if let (Some(arm_rest), Some(live)) = (arm_rest, pose.dir_local(pair.0, pair.1)) {
+                            let cur = base_rot.rotate(arm_rest);
+                            let raw = Quat::from_to_clamped(cur, live, 1.9);
+                            target_delta = Quat::IDENTITY.slerp(raw, 0.30);
+                        }
+                    }
                     if let (Some(rest_dir), Some(pair)) = (j.rest_dir, j.gta_pair)
                         && j.aim_weight > 0.01
                     {
